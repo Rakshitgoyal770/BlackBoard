@@ -14,6 +14,8 @@ import {
   MIN_ZOOM,
   MAX_ZOOM,
   clampCamera,
+  clampToBoard,
+  MAX_PENCIL_POINTS,
 } from '../lib/whiteboard';
 import {
   LiveKitRoom,
@@ -440,7 +442,7 @@ export default function ChatRoom() {
         target.width = width;
         target.height = height;
       }
-      cameraRef.current = clampCamera(cameraRef.current);
+      cameraRef.current = clampCamera(cameraRef.current, target.clientWidth, target.clientHeight);
       redrawBoard(draftShapeRef.current);
     }
 
@@ -698,10 +700,19 @@ export default function ChatRoom() {
     const screenY = event.clientY - rect.top;
     const camera = cameraRef.current;
 
+    // Clamped so a stroke dragged past the window edge stays on the board
+    // (the server rejects shapes outside it).
     return {
-      x: (screenX - camera.x) / camera.zoom,
-      y: (screenY - camera.y) / camera.zoom,
+      x: clampToBoard((screenX - camera.x) / camera.zoom),
+      y: clampToBoard((screenY - camera.y) / camera.zoom),
     };
+  }
+
+  // Every camera change goes through here: keeps the view inside the board, then redraws.
+  function applyCamera(next: { x: number; y: number; zoom: number }) {
+    const canvas = canvasRef.current;
+    cameraRef.current = canvas ? clampCamera(next, canvas.clientWidth, canvas.clientHeight) : next;
+    redrawBoard();
   }
 
   // Send a message to the room; false when the connection is down.
@@ -720,18 +731,16 @@ export default function ChatRoom() {
 
     const worldX = (screenX - camera.x) / camera.zoom;
     const worldY = (screenY - camera.y) / camera.zoom;
-    cameraRef.current = clampCamera({
+    applyCamera({
       zoom: newZoom,
       x: screenX - worldX * newZoom,
       y: screenY - worldY * newZoom,
     });
-    redrawBoard();
   }
 
   function panBy(dx: number, dy: number) {
     const camera = cameraRef.current;
-    cameraRef.current = { ...camera, x: camera.x + dx, y: camera.y + dy };
-    redrawBoard();
+    applyCamera({ ...camera, x: camera.x + dx, y: camera.y + dy });
   }
 
   // Two fingers down: cancel any stroke the first finger started and begin pan/zoom.
@@ -768,8 +777,7 @@ export default function ChatRoom() {
     );
     const worldX = (pinch.startMidX - startCamera.x) / startCamera.zoom;
     const worldY = (pinch.startMidY - startCamera.y) / startCamera.zoom;
-    cameraRef.current = clampCamera({ zoom, x: midX - worldX * zoom, y: midY - worldY * zoom });
-    redrawBoard();
+    applyCamera({ zoom, x: midX - worldX * zoom, y: midY - worldY * zoom });
   }
 
   // Forget a lifted finger. True when the event belonged to a pinch (it must not draw).
@@ -867,6 +875,13 @@ export default function ChatRoom() {
     if (toolRef.current === 'pencil') {
       const draft = draftShapeRef.current;
       if (!draft || draft.type !== 'pencil') return;
+
+      // Skip points closer than 2 screen pixels to the last one (invisible difference,
+      // much smaller strokes) and stop at the server's per-stroke limit.
+      const last = draft.points[draft.points.length - 1];
+      const minGap = 2 / cameraRef.current.zoom;
+      if (last && Math.hypot(coordinates.x - last.x, coordinates.y - last.y) < minGap) return;
+      if (draft.points.length >= MAX_PENCIL_POINTS) return;
 
       draft.points.push(coordinates);
       redrawBoard(draft);

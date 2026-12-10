@@ -9,12 +9,37 @@ type Camera = {
 export const MIN_ZOOM = 0.15;
 export const MAX_ZOOM = 4;
 
-// The board is infinite: the camera can pan anywhere, only the zoom level is limited.
-export function clampCamera(camera: Camera): Camera {
+// The board is a fixed area centred on (0, 0): from BOARD_MIN to BOARD_MAX on both axes
+// (100,000 x 100,000 px). Big enough to feel endless, small enough that nobody gets lost.
+// Keep in sync with BOARD_MIN/BOARD_MAX in apps/ws-backend, which rejects shapes outside it.
+export const BOARD_MIN = -50_000;
+export const BOARD_MAX = 50_000;
+// Most points one pencil stroke may have (the server refuses longer strokes).
+export const MAX_PENCIL_POINTS = 5_000;
+
+export function clampToBoard(value: number) {
+  return Math.min(BOARD_MAX, Math.max(BOARD_MIN, value));
+}
+
+// Keep the view inside the board. `offset` is camera.x (or .y): the screen position of board 0.
+function clampAxis(offset: number, viewSize: number, zoom: number) {
+  const boardSize = (BOARD_MAX - BOARD_MIN) * zoom;
+  if (boardSize <= viewSize) {
+    // Whole board fits on screen: centre it.
+    return viewSize / 2 - ((BOARD_MIN + BOARD_MAX) / 2) * zoom;
+  }
+  const maxOffset = -BOARD_MIN * zoom;          // left/top edge of the screen at BOARD_MIN
+  const minOffset = viewSize - BOARD_MAX * zoom; // right/bottom edge of the screen at BOARD_MAX
+  return Math.min(maxOffset, Math.max(minOffset, offset));
+}
+
+// Limit the zoom level and keep the visible area inside the board.
+export function clampCamera(camera: Camera, viewWidth: number, viewHeight: number): Camera {
+  const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom));
   return {
-    x: camera.x,
-    y: camera.y,
-    zoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom)),
+    zoom,
+    x: clampAxis(camera.x, viewWidth, zoom),
+    y: clampAxis(camera.y, viewHeight, zoom),
   };
 }
 

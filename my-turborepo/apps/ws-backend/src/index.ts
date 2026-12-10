@@ -25,6 +25,48 @@ const SHAPE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 // Close code the frontend treats as "session expired".
 const CLOSE_UNAUTHORIZED = 1008;
 
+// The board is a fixed area; shapes outside it are refused.
+// Keep in sync with BOARD_MIN/BOARD_MAX in apps/frontend/src/lib/whiteboard.ts.
+const BOARD_MIN = -50_000;
+const BOARD_MAX = 50_000;
+const MAX_PENCIL_POINTS = 5_000;
+// Largest message accepted (the ws default is 100 MB). A 5,000-point pencil stroke is ~150 KB.
+const MAX_MESSAGE_BYTES = 256 * 1024;
+
+const onBoard = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= BOARD_MIN && value <= BOARD_MAX;
+
+// Only well-formed shapes that lie on the board are saved and broadcast.
+function isValidShape(message: string): boolean {
+  let shape: Record<string, unknown>;
+  try {
+    shape = JSON.parse(message);
+  } catch {
+    return false;
+  }
+  if (!shape || typeof shape !== "object") return false;
+  if (shape.id !== undefined && (typeof shape.id !== "string" || !SHAPE_ID_PATTERN.test(shape.id))) return false;
+
+  switch (shape.type) {
+    case "rectangle":
+      return [shape.x, shape.y].every(onBoard)
+        && onBoard((shape.x as number) + (shape.width as number))
+        && onBoard((shape.y as number) + (shape.height as number));
+    case "circle":
+      return [shape.centerX, shape.centerY].every(onBoard)
+        && typeof shape.radius === "number" && shape.radius >= 0 && shape.radius <= BOARD_MAX - BOARD_MIN;
+    case "line":
+      return [shape.startX, shape.startY, shape.endX, shape.endY].every(onBoard);
+    case "pencil":
+      return Array.isArray(shape.points)
+        && shape.points.length > 0
+        && shape.points.length <= MAX_PENCIL_POINTS
+        && shape.points.every((point) => point && onBoard(point.x) && onBoard(point.y));
+    default:
+      return false;
+  }
+}
+
 interface User {
   ws: WebSocket;
   userId: string;
@@ -70,9 +112,16 @@ const server = createServer((req, res) => {
   res.end("WebSocket server is running");
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE_BYTES });
 
 wss.on("connection", (ws: WebSocket, request: IncomingMessage) => {
+  // Without an 'error' listener, one bad frame from any client (too large, invalid
+  // UTF-8, bad opcode) is an unhandled 'error' event and crashes the whole server.
+  // ws closes the offending socket itself; we only log it.
+  ws.on("error", (error) => {
+    console.warn("WebSocket client error:", error.message);
+  });
+
   const requestUrl = request.url ?? "";
   const parsedUrl = new URL(requestUrl, "http://localhost");
   const token = parsedUrl.searchParams.get("token");
@@ -154,6 +203,11 @@ wss.on("connection", (ws: WebSocket, request: IncomingMessage) => {
       const message = parsedData.message;
 
       if (!Number.isFinite(roomId) || !message) {
+        return;
+      }
+
+      if (!isValidShape(message)) {
+        console.warn("Rejected invalid or off-board shape", { roomId, userId });
         return;
       }
 

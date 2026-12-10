@@ -3,7 +3,7 @@ import { existsSync } from "fs";
 import { fileURLToPath } from "url";
 import jwt from "jsonwebtoken";
 import { prisma } from "@repo/db";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer, type RawData } from "ws";
 
 // Use the same JWT secret as the API in local development. Production
 // deployments provide JWT_SECRET directly and are never overwritten.
@@ -98,7 +98,17 @@ wss.on("connection", (ws: WebSocket, request: IncomingMessage) => {
 
   users.push(currentUser);
 
-  ws.on("message", async (data) => {
+  // Handle this socket's messages strictly one after another. Handlers await the
+  // database; run concurrently, an undo (delete) sent right after a draw or redo
+  // (create) could run first, find nothing, and leave the shape stuck on the board.
+  let queue: Promise<void> = Promise.resolve();
+  ws.on("message", (data) => {
+    queue = queue.then(() => handleMessage(data)).catch((error) => {
+      console.error("Error handling message:", error);
+    });
+  });
+
+  async function handleMessage(data: RawData) {
     let parsedData: {
       type?: string;
       roomId?: string | number;
@@ -223,7 +233,7 @@ wss.on("connection", (ws: WebSocket, request: IncomingMessage) => {
         console.error("Error deleting shape:", error);
       }
     }
-  });
+  }
 
   ws.on("close", () => {
     // Drop disconnected sockets from the active user list to avoid stale broadcasts.

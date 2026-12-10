@@ -534,6 +534,15 @@ a {
   touch-action: none;
 }
 
+.board-canvas.tool-hand {
+  cursor: grab;
+}
+
+/* Hand tool, or right/middle-click drag with any tool. */
+.board-canvas.panning {
+  cursor: grabbing;
+}
+
 .board-empty {
   width: 100%;
   height: 100%;
@@ -832,12 +841,18 @@ a {
 }
 
 /* "Connecting..." / "Video unavailable" sit on top of the strip instead of beside it. */
-.video-status {
+.video-wrap-body .video-status {
   position: absolute;
   inset: 8px;
   width: auto;
   height: auto;
   z-index: 3;
+  /* Opaque, so the tiles underneath don't show through the message. */
+  background: var(--surface);
+}
+
+.video-wrap-body .video-status.error {
+  background: linear-gradient(var(--danger-subtle), var(--danger-subtle)), var(--surface);
 }
 
 .video-strip-wrap {
@@ -1119,6 +1134,27 @@ a {
   .dock-leave-btn {
     justify-content: center;
     padding: 0;
+  }
+}
+
+/* Narrowest phones (≤400px): 11 buttons only fit without the separators. */
+@media (max-width: 400px) {
+  .dock-toolbar {
+    gap: 6px;
+  }
+
+  .dock-group {
+    gap: 1px;
+  }
+
+  .dock-separator {
+    display: none;
+  }
+
+  .dock-item,
+  .dock-leave-btn {
+    width: 28px;
+    height: 28px;
   }
 }
 

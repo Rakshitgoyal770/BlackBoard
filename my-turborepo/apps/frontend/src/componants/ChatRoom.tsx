@@ -1,10 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  PointerEvent as ReactPointerEvent,
-  WheelEvent as ReactWheelEvent,
-} from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { API_BASE, WS_BASE } from '../lib/config';
 import { clearToken, getToken } from '../lib/auth';
@@ -37,6 +34,7 @@ import {
   ChevronUp,
   Circle,
   Copy,
+  Hand,
   LogOut,
   Mic,
   MicOff,
@@ -97,6 +95,17 @@ const PANEL_MOBILE_TOP = 58;
 const TILE_MIN_WIDTH = 110;
 const TILE_GAP = 8;
 const PANEL_BODY_PADDING = 16;
+
+// ── Touchpad / wheel feel ───────────────────────────────────────────────
+// Pan: board pixels moved per pixel of two-finger scroll (1 = follows the fingers exactly).
+const WHEEL_PAN_SPEED = 1;
+// Zoom (touchpad pinch, Ctrl+wheel): higher = faster. A mouse-wheel notch zooms ~14%,
+// a touchpad pinch zooms smoothly in small steps.
+const WHEEL_ZOOM_SPEED = 0.006;
+const WHEEL_ZOOM_MAX_STEP = 25;
+
+// Drawing tools plus the hand (pan) tool, which only moves the view.
+type BoardTool = Tool | 'hand';
 
 type PanelPosition = { x: number; y: number };
 type PanelSize = { width: number; height: number };
@@ -291,7 +300,7 @@ export default function ChatRoom() {
 
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const toolRef = useRef<Tool>('rectangle');
+  const toolRef = useRef<BoardTool>('rectangle');
   const shapesRef = useRef<Shape[]>([]);
   const draftShapeRef = useRef<Shape | null>(null);
   const drawStateRef = useRef({ drawing: false, startX: 0, startY: 0 });
@@ -300,7 +309,8 @@ export default function ChatRoom() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [selectedTool, setSelectedTool] = useState<Tool>('rectangle');
+  const [selectedTool, setSelectedTool] = useState<BoardTool>('rectangle');
+  const [isPanning, setIsPanning] = useState(false);
   const [shapes, setShapes] = useState<Shape[]>([]);
   const [videoToken, setVideoToken] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -430,7 +440,7 @@ export default function ChatRoom() {
         target.width = width;
         target.height = height;
       }
-      cameraRef.current = clampCamera(cameraRef.current, target.clientWidth, target.clientHeight);
+      cameraRef.current = clampCamera(cameraRef.current);
       redrawBoard(draftShapeRef.current);
     }
 
@@ -438,6 +448,41 @@ export default function ChatRoom() {
     const observer = new ResizeObserver(fitCanvasToScreen);
     observer.observe(canvas);
     return () => observer.disconnect();
+  }, [loading]);
+
+  // Touchpad and mouse wheel, like Figma/Excalidraw:
+  //   two-finger scroll / wheel -> pan the board (1:1 with the fingers)
+  //   touchpad pinch / Ctrl+wheel -> zoom, gently and in proportion to the gesture
+  // (Before, every scroll event zoomed by a fixed 10%, so a touchpad scroll zoomed wildly.)
+  // Registered natively with passive:false so preventDefault also stops the browser's
+  // own page zoom on Ctrl+wheel and pinch; React's onWheel listener is passive.
+  useEffect(() => {
+    if (loading) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    function handleWheel(event: WheelEvent) {
+      event.preventDefault();
+      const target = canvasRef.current;
+      if (!target) return;
+
+      // deltaMode 1 = lines (some mice), 2 = pages; convert to pixels.
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? target.clientHeight : 1;
+      const dx = event.deltaX * unit;
+      const dy = event.deltaY * unit;
+
+      if (event.ctrlKey || event.metaKey) {
+        const rect = target.getBoundingClientRect();
+        const step = clamp(dy, -WHEEL_ZOOM_MAX_STEP, WHEEL_ZOOM_MAX_STEP);
+        zoomAt(event.clientX - rect.left, event.clientY - rect.top, Math.exp(-step * WHEEL_ZOOM_SPEED));
+        return;
+      }
+
+      panBy(-dx * WHEEL_PAN_SPEED, -dy * WHEEL_PAN_SPEED);
+    }
+
+    canvas.addEventListener('wheel', handleWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', handleWheel);
   }, [loading]);
 
   const roomLabel = useMemo(() => {
@@ -573,6 +618,9 @@ export default function ChatRoom() {
 
     const socket = new WebSocket(`${WS_BASE}?token=${encodeURIComponent(currentToken)}`);
     socketRef.current = socket;
+    // Set when we close the socket ourselves (leaving the room), so that is not reported
+    // to the user as a lost connection.
+    let closedByUs = false;
 
     socket.addEventListener('open', () => {
       socket.send(JSON.stringify({ type: 'join_room', roomId }));
@@ -597,6 +645,10 @@ export default function ChatRoom() {
         if (!parsed) return;
         const incomingShape = withStoredId(parsed, data.id);
 
+        // One of our shapes that we have undone since sending it: the server's save can
+        // finish after the undo, and its echo must not bring the shape back.
+        if (incomingShape.id && redoStack.current.some((shape) => shape.id === incomingShape.id)) return;
+
         // Our own shapes come back as an echo; the id de-duplication in mergeShapes drops them.
         const nextShapes = mergeShapes(shapesRef.current, [incomingShape]);
         shapesRef.current = nextShapes;
@@ -607,6 +659,7 @@ export default function ChatRoom() {
     });
 
     socket.addEventListener('close', (event) => {
+      if (closedByUs) return;
       if (event.code === 1008 || event.reason === 'Unauthorized') {
         handleSessionExpired();
         return;
@@ -615,6 +668,7 @@ export default function ChatRoom() {
     });
 
     return () => {
+      closedByUs = true;
       if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: 'leave_room', roomId }));
       }
@@ -658,30 +712,25 @@ export default function ChatRoom() {
     return true;
   }
 
-  function handleWheel(event: ReactWheelEvent<HTMLCanvasElement>) {
-    event.preventDefault();
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
+  // Zoom by `factor`, keeping the board point under (screenX, screenY) where it is.
+  function zoomAt(screenX: number, screenY: number, factor: number) {
     const camera = cameraRef.current;
-    const oldZoom = camera.zoom;
-    const zoomFactor = event.deltaY < 0 ? 1.1 : 0.9;
-    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * zoomFactor));
+    const newZoom = clamp(camera.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+    if (newZoom === camera.zoom) return;
 
-    if (newZoom === oldZoom) return;
+    const worldX = (screenX - camera.x) / camera.zoom;
+    const worldY = (screenY - camera.y) / camera.zoom;
+    cameraRef.current = clampCamera({
+      zoom: newZoom,
+      x: screenX - worldX * newZoom,
+      y: screenY - worldY * newZoom,
+    });
+    redrawBoard();
+  }
 
-    const rect = canvas.getBoundingClientRect();
-    const mouseX = event.clientX - rect.left;
-    const mouseY = event.clientY - rect.top;
-
-    const worldX = (mouseX - camera.x) / oldZoom;
-    const worldY = (mouseY - camera.y) / oldZoom;
-
-    camera.zoom = newZoom;
-    camera.x = mouseX - worldX * newZoom;
-    camera.y = mouseY - worldY * newZoom;
-
-    cameraRef.current = clampCamera(camera, canvas.clientWidth, canvas.clientHeight);
+  function panBy(dx: number, dy: number) {
+    const camera = cameraRef.current;
+    cameraRef.current = { ...camera, x: camera.x + dx, y: camera.y + dy };
     redrawBoard();
   }
 
@@ -691,6 +740,9 @@ export default function ChatRoom() {
     const rect = canvas.getBoundingClientRect();
     drawStateRef.current.drawing = false;
     draftShapeRef.current = null;
+    // A one-finger hand-tool pan becomes a pinch; it must not resume with a jump afterwards.
+    panStateRef.current = { active: false, pointerId: null, lastX: 0, lastY: 0 };
+    setIsPanning(false);
     pinchRef.current = {
       startDistance: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
       startMidX: (a.x + b.x) / 2 - rect.left,
@@ -716,11 +768,7 @@ export default function ChatRoom() {
     );
     const worldX = (pinch.startMidX - startCamera.x) / startCamera.zoom;
     const worldY = (pinch.startMidY - startCamera.y) / startCamera.zoom;
-    cameraRef.current = clampCamera(
-      { zoom, x: midX - worldX * zoom, y: midY - worldY * zoom },
-      canvas.clientWidth,
-      canvas.clientHeight
-    );
+    cameraRef.current = clampCamera({ zoom, x: midX - worldX * zoom, y: midY - worldY * zoom });
     redrawBoard();
   }
 
@@ -754,8 +802,8 @@ export default function ChatRoom() {
       if (touchPointsRef.current.size > 2 || pinchRef.current) return;
     }
 
-    // RIGHT CLICK or MIDDLE CLICK → PAN
-    if (event.button === 2 || event.button === 1) {
+    // PAN: hand tool (left click / one finger), or right / middle click with any tool.
+    if (event.button === 2 || event.button === 1 || (event.button === 0 && toolRef.current === 'hand')) {
       event.preventDefault();
       panStateRef.current = {
         active: true,
@@ -763,6 +811,7 @@ export default function ChatRoom() {
         lastX: event.clientX,
         lastY: event.clientY,
       };
+      setIsPanning(true);
       event.currentTarget.setPointerCapture(event.pointerId);
       return;
     }
@@ -803,17 +852,9 @@ export default function ChatRoom() {
     if (panStateRef.current.active && panStateRef.current.pointerId === event.pointerId) {
       const dx = event.clientX - panStateRef.current.lastX;
       const dy = event.clientY - panStateRef.current.lastY;
-
-      cameraRef.current.x += dx;
-      cameraRef.current.y += dy;
       panStateRef.current.lastX = event.clientX;
       panStateRef.current.lastY = event.clientY;
-
-      const canvas = canvasRef.current;
-      if (canvas) {
-        cameraRef.current = clampCamera(cameraRef.current, canvas.clientWidth, canvas.clientHeight);
-      }
-      redrawBoard();
+      panBy(dx, dy);
       return;
     }
 
@@ -832,8 +873,11 @@ export default function ChatRoom() {
       return;
     }
 
+    const tool = toolRef.current;
+    if (tool === 'hand') return;
+
     draftShapeRef.current = buildShape(
-      toolRef.current,
+      tool,
       drawStateRef.current.startX,
       drawStateRef.current.startY,
       coordinates.x,
@@ -858,13 +902,17 @@ export default function ChatRoom() {
     }
 
     let nextShape: Shape;
+    const tool = toolRef.current;
 
-    if (toolRef.current === 'pencil') {
+    if (tool === 'hand') {
+      draftShapeRef.current = null;
+      return;
+    } else if (tool === 'pencil') {
       if (!draftShapeRef.current || draftShapeRef.current.type !== 'pencil') return;
       nextShape = draftShapeRef.current;
     } else {
       nextShape = buildShape(
-        toolRef.current,
+        tool,
         drawStateRef.current.startX,
         drawStateRef.current.startY,
         coordinates.x,
@@ -894,17 +942,21 @@ export default function ChatRoom() {
     setShapes(nextShapes);
   }
 
+  // End a pan if this pointer was panning. True when it was.
+  function endPan(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (!panStateRef.current.active || panStateRef.current.pointerId !== event.pointerId) return false;
+    panStateRef.current.active = false;
+    panStateRef.current.pointerId = null;
+    setIsPanning(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    return true;
+  }
+
   function handlePointerUp(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (releaseTouch(event)) return;
-
-    if (panStateRef.current.active && panStateRef.current.pointerId === event.pointerId) {
-      panStateRef.current.active = false;
-      panStateRef.current.pointerId = null;
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      return;
-    }
+    if (endPan(event)) return;
 
     if (event.button === 0) {
       finishDrawing(event, true);
@@ -921,6 +973,7 @@ export default function ChatRoom() {
   // The browser took the pointer away (e.g. a system gesture): drop the stroke, draw nothing.
   function handlePointerCancel(event: ReactPointerEvent<HTMLCanvasElement>) {
     releaseTouch(event);
+    endPan(event);
     finishDrawing(event, false);
   }
 
@@ -963,6 +1016,10 @@ export default function ChatRoom() {
   // Keyboard Shortcuts
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
+      if (event.key.toLowerCase() === 'h' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        setSelectedTool('hand');
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !event.shiftKey) {
         event.preventDefault();
         undo();
@@ -1061,13 +1118,14 @@ export default function ChatRoom() {
           <div className="canvas-wrap">
             <canvas
               ref={canvasRef}
-              className="board-canvas"
+              className={`board-canvas ${selectedTool === 'hand' ? 'tool-hand' : ''} ${
+                isPanning ? 'panning' : ''
+              }`}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerCancel}
               onPointerLeave={handlePointerLeave}
-              onWheel={handleWheel}
               onContextMenu={(event) => event.preventDefault()}
             />
           </div>
@@ -1188,6 +1246,15 @@ export default function ChatRoom() {
         <nav className="dock-toolbar" aria-label="Meeting Controls">
           {/* Drawing Tools Cluster */}
           <div className="dock-group" role="group" aria-label="Drawing Tools">
+            <button
+              className={`dock-item ${selectedTool === 'hand' ? 'active' : ''}`}
+              type="button"
+              onClick={() => setSelectedTool('hand')}
+              title="Hand: drag to move the board (H)"
+              aria-label="Hand"
+            >
+              <Hand size={17} />
+            </button>
             <button
               className={`dock-item ${selectedTool === 'rectangle' ? 'active' : ''}`}
               type="button"

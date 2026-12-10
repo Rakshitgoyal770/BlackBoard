@@ -6,52 +6,35 @@ type Camera = {
     zoom: number;
 };
 
-export const WORLD_WIDTH = 10000;
-export const WORLD_HEIGHT = 10000;
-
 export const MIN_ZOOM = 0.15;
 export const MAX_ZOOM = 4;
 
-export function clampCamera(
-  camera: Camera,
-  canvasWidth: number,
-  canvasHeight: number
-): Camera {
-  const worldScreenWidth = WORLD_WIDTH * camera.zoom;
-  const worldScreenHeight = WORLD_HEIGHT * camera.zoom;
-
-  let x = camera.x;
-  let y = camera.y;
-
-  // If the world is larger than the viewport,
-  // keep the viewport inside the world.
-  if (worldScreenWidth >= canvasWidth) {
-    const minX = canvasWidth - worldScreenWidth;
-    const maxX = 0;
-
-    x = Math.max(minX, Math.min(maxX, x));
-  } else {
-    // World is smaller than viewport.
-    // Keep the world centered.
-    x = (canvasWidth - worldScreenWidth) / 2;
-  }
-
-  if (worldScreenHeight >= canvasHeight) {
-    const minY = canvasHeight - worldScreenHeight;
-    const maxY = 0;
-
-    y = Math.max(minY, Math.min(maxY, y));
-  } else {
-    // World is smaller than viewport.
-    // Keep the world centered.
-    y = (canvasHeight - worldScreenHeight) / 2;
-  }
-
+// The board is infinite: the camera can pan anywhere, only the zoom level is limited.
+export function clampCamera(camera: Camera): Camera {
   return {
-    x,
-    y,
+    x: camera.x,
+    y: camera.y,
     zoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom)),
   };
+}
+
+// Dot grid that moves and scales with the camera, so panning and zooming are visible
+// on an otherwise empty infinite board.
+const GRID_SPACING = 32;
+
+function drawGrid(context: CanvasRenderingContext2D, width: number, height: number, camera: Camera) {
+  let spacing = GRID_SPACING * camera.zoom;
+  while (spacing < 14) spacing *= 2; // zoomed far out: skip dots instead of drawing thousands
+  const offsetX = ((camera.x % spacing) + spacing) % spacing;
+  const offsetY = ((camera.y % spacing) + spacing) % spacing;
+  const dot = Math.max(1, Math.min(2, camera.zoom * 1.5));
+
+  context.fillStyle = 'rgba(148, 163, 184, 0.16)';
+  for (let x = offsetX; x < width; x += spacing) {
+    for (let y = offsetY; y < height; y += spacing) {
+      context.fillRect(x - dot / 2, y - dot / 2, dot, dot);
+    }
+  }
 }
 
 
@@ -198,6 +181,7 @@ export function drawScene(
   context.fillRect(0, 0, canvas.width, canvas.height);
 
   context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  drawGrid(context, canvas.clientWidth, canvas.clientHeight, camera);
   shapes.forEach((shape) =>
     drawShape(context, shape, camera, false)
 );

@@ -285,10 +285,16 @@ app.post('/video-token', middleware, async (req, res) => {
             return res.status(404).send('Room not found');
         }
 
+        // The display name shown on each video tile (without it, tiles showed the user's UUID).
+        const user = await prisma.user.findUnique({
+            where: { id: String(userId) },
+            select: { username: true, name: true },
+        });
+
         const at = new AccessToken(
             livekitApiKey,
             livekitApiSecret,
-            { identity: String(userId) }
+            { identity: String(userId), name: user?.username || user?.name || undefined }
         );
 
         at.addGrant({

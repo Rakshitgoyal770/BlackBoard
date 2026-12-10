@@ -506,6 +506,9 @@ a {
   position: relative;
   width: 100vw;
   height: 100vh;
+  /* dvh = the visible height on phones, excluding the browser's address bar,
+     so the bottom toolbar is never hidden behind it. */
+  height: 100dvh;
   overflow: hidden;
   background-color: #07090c;
 }
@@ -770,6 +773,40 @@ a {
   color: var(--text-secondary);
 }
 
+.panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.panel-collapse-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.panel-collapse-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.video-wrap.collapsed .panel-drag-handle {
+  border-bottom: none;
+}
+
+.video-wrap.collapsed .video-wrap-body,
+.video-wrap.collapsed .panel-resize-grip-corner {
+  display: none;
+}
+
 .panel-participant-count {
   padding: 1px 6px;
   border-radius: 4px;
@@ -779,12 +816,28 @@ a {
 }
 
 .video-wrap-body {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   height: 100%;
   padding: 8px;
   display: flex;
   align-items: center;
+}
+
+/* LiveKit's own container must fill the body so the strip gets the full height. */
+.video-wrap-body > .lk-room-container {
+  width: 100%;
+  height: 100%;
+}
+
+/* "Connecting..." / "Video unavailable" sit on top of the strip instead of beside it. */
+.video-status {
+  position: absolute;
+  inset: 8px;
+  width: auto;
+  height: auto;
+  z-index: 3;
 }
 
 .video-strip-wrap {
@@ -795,13 +848,16 @@ a {
   height: 100%;
 }
 
+/* The panel shows as many tiles as fit (see tilesPerPage); arrows page through the rest,
+   so the strip never needs a horizontal scrollbar. */
 .video-strip {
   flex: 1 1 auto;
+  min-width: 0;
   display: flex;
+  justify-content: center;
   gap: 8px;
-  overflow-x: auto;
+  overflow: hidden;
   height: 100%;
-  scrollbar-width: thin;
 }
 
 .video-strip::-webkit-scrollbar {
@@ -815,10 +871,11 @@ a {
 
 .video-tile {
   position: relative;
-  width: 156px;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 240px;
   height: 100%;
   min-height: 48px;
-  flex-shrink: 0;
   border-radius: 8px;
   overflow: hidden;
   background: #080a0e;
@@ -878,10 +935,28 @@ a {
 }
 
 .video-placeholder.error {
+  flex-direction: column;
+  gap: 8px;
   color: #fca5a5;
   background: var(--danger-subtle);
   padding: 8px;
   text-align: center;
+}
+
+.video-retry-btn {
+  padding: 5px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-border);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.video-retry-btn:hover {
+  background: var(--danger);
+  border-color: var(--danger);
 }
 
 .participant-overlay-badge {
@@ -1010,8 +1085,53 @@ a {
     padding: 4px 8px;
   }
 
-  .video-wrap {
-    width: 240px !important;
-    height: 140px !important;
+  /* Below the room pill (and the video panel's default spot) rather than on top of it. */
+  .status-toast {
+    top: auto;
+    bottom: 64px;
+    max-width: calc(100vw - 32px);
+    text-align: center;
+  }
+}
+
+/* Small phones (360-430px wide): the 10-button dock was ~410px wide and ran off screen. */
+@media (max-width: 480px) {
+  .dock-toolbar {
+    gap: 2px;
+    padding: 4px;
+    max-width: calc(100vw - 12px);
+  }
+
+  .dock-group {
+    gap: 2px;
+  }
+
+  .dock-separator {
+    margin: 0 2px;
+  }
+
+  .dock-item,
+  .dock-leave-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .dock-leave-btn {
+    justify-content: center;
+    padding: 0;
+  }
+}
+
+/* Touch screens: a 14px resize corner is too small to grab with a finger. */
+@media (pointer: coarse) {
+  .panel-resize-grip-corner {
+    width: 28px;
+    height: 28px;
+    padding: 5px;
+  }
+
+  .panel-collapse-btn {
+    width: 28px;
+    height: 28px;
   }
 }

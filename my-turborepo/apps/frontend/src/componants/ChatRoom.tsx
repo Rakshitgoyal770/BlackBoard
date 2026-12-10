@@ -31,8 +31,10 @@ import { Track } from 'livekit-client';
 import '@livekit/components-styles';
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Circle,
   Copy,
   LogOut,
@@ -87,10 +89,32 @@ const PANEL_MAX_HEIGHT = 380;
 const PANEL_DEFAULT_WIDTH = 320;
 const PANEL_DEFAULT_HEIGHT = 160;
 const PANEL_VIEWPORT_MARGIN = 14;
-const PARTICIPANTS_PER_PAGE = 4;
+const PANEL_HEADER_HEIGHT = 34; // 32px header + borders
+// On phones the panel starts below the room pill instead of covering it.
+const MOBILE_BREAKPOINT = 640;
+const PANEL_MOBILE_TOP = 58;
+// Each video tile gets at least this much width; the panel shows as many as fit.
+const TILE_MIN_WIDTH = 110;
+const TILE_GAP = 8;
+const PANEL_BODY_PADDING = 16;
 
 type PanelPosition = { x: number; y: number };
 type PanelSize = { width: number; height: number };
+type Camera = { x: number; y: number; zoom: number };
+
+// Keep the panel inside the screen: never wider than the viewport, never taller than half of it.
+function fitPanelSize(size: PanelSize): PanelSize {
+  if (typeof window === 'undefined') return size;
+  const maxWidth = Math.min(PANEL_MAX_WIDTH, window.innerWidth - PANEL_VIEWPORT_MARGIN * 2);
+  const maxHeight = Math.max(PANEL_MIN_HEIGHT, Math.min(PANEL_MAX_HEIGHT, window.innerHeight * 0.5));
+  const width = clamp(size.width, Math.min(PANEL_MIN_WIDTH, maxWidth), maxWidth);
+  const height = clamp(size.height, PANEL_MIN_HEIGHT, maxHeight);
+  return width === size.width && height === size.height ? size : { width, height };
+}
+
+function tilesPerPage(panelWidth: number) {
+  return Math.max(1, Math.floor((panelWidth - PANEL_BODY_PADDING + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)));
+}
 
 // De-duplicate by shape id. (Comparing the JSON of whole shapes, as before, merged two
 // identical shapes drawn on purpose into one.) The JSON key is only a fallback for id-less shapes.
@@ -138,7 +162,7 @@ function priorityRank(
 }
 
 // ── Floating Video Strip Component ───────────────────────────────────────
-function VideoStrip({ adminIdentity }: { adminIdentity?: string }) {
+function VideoStrip({ adminIdentity, perPage }: { adminIdentity?: string; perPage: number }) {
   const room = useRoomContext();
   const localIdentity = room.localParticipant.identity;
 
@@ -164,16 +188,13 @@ function VideoStrip({ adminIdentity }: { adminIdentity?: string }) {
     });
   }, [tracks, adminIdentity, localIdentity]);
 
-  const pageCount = Math.max(1, Math.ceil(sortedTracks.length / PARTICIPANTS_PER_PAGE));
+  const pageCount = Math.max(1, Math.ceil(sortedTracks.length / perPage));
 
   useEffect(() => {
     setPage((current) => clamp(current, 0, pageCount - 1));
   }, [pageCount]);
 
-  const visibleTracks = sortedTracks.slice(
-    page * PARTICIPANTS_PER_PAGE,
-    page * PARTICIPANTS_PER_PAGE + PARTICIPANTS_PER_PAGE
-  );
+  const visibleTracks = sortedTracks.slice(page * perPage, page * perPage + perPage);
 
   if (tracks.length === 0) {
     return <div className="video-placeholder">Waiting for others to join...</div>;
@@ -196,7 +217,7 @@ function VideoStrip({ adminIdentity }: { adminIdentity?: string }) {
       <div className="video-strip">
         {visibleTracks.map((track) => {
           const isLocal = track.participant.identity === localIdentity;
-          const name = track.participant.name || track.participant.identity || (isLocal ? 'You' : 'Participant');
+          const name = isLocal ? 'You' : track.participant.name || 'Participant';
 
           return (
             <div
@@ -283,7 +304,9 @@ export default function ChatRoom() {
   const [shapes, setShapes] = useState<Shape[]>([]);
   const [videoToken, setVideoToken] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
-  const [videoStatus, setVideoStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  // loading = fetching a token, connecting = joining the call, ready = in the call.
+  const [videoStatus, setVideoStatus] = useState<'loading' | 'connecting' | 'ready' | 'error'>('loading');
+  const [videoAttempt, setVideoAttempt] = useState(0);
   const [cameraOn, setCameraOn] = useState(initialCameraOn);
   const [micOn, setMicOn] = useState(initialMicOn);
   const [speakerOn, setSpeakerOn] = useState(true);
@@ -294,10 +317,10 @@ export default function ChatRoom() {
 
   // ── Floating participant panel state ───────────────────────────────────
   const [panelPosition, setPanelPosition] = useState<PanelPosition | null>(null);
-  const [panelSize, setPanelSize] = useState<PanelSize>({
-    width: PANEL_DEFAULT_WIDTH,
-    height: PANEL_DEFAULT_HEIGHT,
-  });
+  const [panelSize, setPanelSize] = useState<PanelSize>(() =>
+    fitPanelSize({ width: PANEL_DEFAULT_WIDTH, height: PANEL_DEFAULT_HEIGHT })
+  );
+  const [panelCollapsed, setPanelCollapsed] = useState(false);
   const [isDraggingPanel, setIsDraggingPanel] = useState(false);
   const [isResizingPanel, setIsResizingPanel] = useState(false);
   const dragStateRef = useRef({ startX: 0, startY: 0, originX: 0, originY: 0 });
@@ -315,11 +338,20 @@ export default function ChatRoom() {
     lastY: 0,
   });
 
-  const cameraRef = useRef({
+  const cameraRef = useRef<Camera>({
     x: 0,
     y: 0,
     zoom: 1,
   });
+
+  // Touch: one finger draws, two fingers pan and pinch-zoom.
+  const touchPointsRef = useRef(new Map<number, { x: number; y: number }>());
+  const pinchRef = useRef<{
+    startDistance: number;
+    startMidX: number;
+    startMidY: number;
+    startCamera: Camera;
+  } | null>(null);
 
   function handleSessionExpired() {
     clearToken();
@@ -357,15 +389,21 @@ export default function ChatRoom() {
     return () => clearInterval(interval);
   }, []);
 
-  // Initial panel placement (top right)
+  // What the panel occupies on screen: just the header when collapsed.
+  const visiblePanelSize: PanelSize = panelCollapsed
+    ? { width: panelSize.width, height: PANEL_HEADER_HEIGHT }
+    : panelSize;
+
+  // Initial panel placement (top right; below the room pill on phones), kept on screen on resize.
   useEffect(() => {
     function placeOrClamp() {
+      setPanelSize((size) => fitPanelSize(size));
       setPanelPosition((current) => {
         const base = current ?? {
-          x: window.innerWidth - panelSize.width - PANEL_VIEWPORT_MARGIN,
-          y: PANEL_VIEWPORT_MARGIN,
+          x: window.innerWidth - visiblePanelSize.width - PANEL_VIEWPORT_MARGIN,
+          y: window.innerWidth <= MOBILE_BREAKPOINT ? PANEL_MOBILE_TOP : PANEL_VIEWPORT_MARGIN,
         };
-        return clampPanelPosition(base.x, base.y, panelSize);
+        return clampPanelPosition(base.x, base.y, visiblePanelSize);
       });
     }
 
@@ -373,7 +411,34 @@ export default function ChatRoom() {
     window.addEventListener('resize', placeOrClamp);
     return () => window.removeEventListener('resize', placeOrClamp);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelSize.width, panelSize.height]);
+  }, [visiblePanelSize.width, visiblePanelSize.height]);
+
+  // Size the canvas bitmap to its on-screen size (x devicePixelRatio). A fixed 1920x1080
+  // bitmap stretched to a portrait phone turned circles into ovals.
+  useEffect(() => {
+    if (loading) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    function fitCanvasToScreen() {
+      const target = canvasRef.current;
+      if (!target) return;
+      const pixelRatio = window.devicePixelRatio || 1;
+      const width = Math.max(1, Math.round(target.clientWidth * pixelRatio));
+      const height = Math.max(1, Math.round(target.clientHeight * pixelRatio));
+      if (target.width !== width || target.height !== height) {
+        target.width = width;
+        target.height = height;
+      }
+      cameraRef.current = clampCamera(cameraRef.current, target.clientWidth, target.clientHeight);
+      redrawBoard(draftShapeRef.current);
+    }
+
+    fitCanvasToScreen();
+    const observer = new ResizeObserver(fitCanvasToScreen);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [loading]);
 
   const roomLabel = useMemo(() => {
     if (room?.slug) return room.slug;
@@ -485,7 +550,7 @@ export default function ChatRoom() {
         if (!isActive) return;
         setVideoToken(data.token);
         setVideoUrl(data.url);
-        setVideoStatus('ready');
+        setVideoStatus('connecting'); // "ready" only once LiveKit reports it has connected
       } catch (error) {
         if (!isActive) return;
         setVideoToken(null);
@@ -499,7 +564,7 @@ export default function ChatRoom() {
     return () => {
       isActive = false;
     };
-  }, [roomId, token]);
+  }, [roomId, token, videoAttempt]);
 
   // Whiteboard realtime sync over WebSocket
   useEffect(() => {
@@ -573,9 +638,10 @@ export default function ChatRoom() {
     const canvas = canvasRef.current;
     if (!canvas) return null;
 
+    // Camera and shapes live in CSS pixels, so no bitmap scaling is needed here.
     const rect = canvas.getBoundingClientRect();
-    const screenX = (event.clientX - rect.left) * (canvas.width / rect.width);
-    const screenY = (event.clientY - rect.top) * (canvas.height / rect.height);
+    const screenX = event.clientX - rect.left;
+    const screenY = event.clientY - rect.top;
     const camera = cameraRef.current;
 
     return {
@@ -605,8 +671,8 @@ export default function ChatRoom() {
     if (newZoom === oldZoom) return;
 
     const rect = canvas.getBoundingClientRect();
-    const mouseX = (event.clientX - rect.left) * (canvas.width / rect.width);
-    const mouseY = (event.clientY - rect.top) * (canvas.height / rect.height);
+    const mouseX = event.clientX - rect.left;
+    const mouseY = event.clientY - rect.top;
 
     const worldX = (mouseX - camera.x) / oldZoom;
     const worldY = (mouseY - camera.y) / oldZoom;
@@ -615,8 +681,56 @@ export default function ChatRoom() {
     camera.x = mouseX - worldX * newZoom;
     camera.y = mouseY - worldY * newZoom;
 
-    cameraRef.current = clampCamera(camera, canvas.width, canvas.height);
+    cameraRef.current = clampCamera(camera, canvas.clientWidth, canvas.clientHeight);
     redrawBoard();
+  }
+
+  // Two fingers down: cancel any stroke the first finger started and begin pan/zoom.
+  function startPinch(canvas: HTMLCanvasElement) {
+    const [a, b] = [...touchPointsRef.current.values()];
+    const rect = canvas.getBoundingClientRect();
+    drawStateRef.current.drawing = false;
+    draftShapeRef.current = null;
+    pinchRef.current = {
+      startDistance: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+      startMidX: (a.x + b.x) / 2 - rect.left,
+      startMidY: (a.y + b.y) / 2 - rect.top,
+      startCamera: { ...cameraRef.current },
+    };
+    redrawBoard(null);
+  }
+
+  // Zoom by the change in finger distance; keep the point under the fingers' midpoint fixed.
+  function updatePinch(canvas: HTMLCanvasElement) {
+    const pinch = pinchRef.current;
+    if (!pinch) return;
+    const [a, b] = [...touchPointsRef.current.values()];
+    const rect = canvas.getBoundingClientRect();
+    const midX = (a.x + b.x) / 2 - rect.left;
+    const midY = (a.y + b.y) / 2 - rect.top;
+    const { startCamera } = pinch;
+    const zoom = clamp(
+      startCamera.zoom * (Math.hypot(b.x - a.x, b.y - a.y) / pinch.startDistance),
+      MIN_ZOOM,
+      MAX_ZOOM
+    );
+    const worldX = (pinch.startMidX - startCamera.x) / startCamera.zoom;
+    const worldY = (pinch.startMidY - startCamera.y) / startCamera.zoom;
+    cameraRef.current = clampCamera(
+      { zoom, x: midX - worldX * zoom, y: midY - worldY * zoom },
+      canvas.clientWidth,
+      canvas.clientHeight
+    );
+    redrawBoard();
+  }
+
+  // Forget a lifted finger. True when the event belonged to a pinch (it must not draw).
+  function releaseTouch(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (event.pointerType !== 'touch') return false;
+    touchPointsRef.current.delete(event.pointerId);
+    if (!pinchRef.current) return false;
+    if (touchPointsRef.current.size < 2) pinchRef.current = null;
+    return true;
   }
 
   function redrawBoard(previewShape?: Shape | null) {
@@ -630,6 +744,16 @@ export default function ChatRoom() {
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (event.pointerType === 'touch') {
+      touchPointsRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      event.currentTarget.setPointerCapture(event.pointerId);
+      if (touchPointsRef.current.size === 2) {
+        startPinch(event.currentTarget);
+        return;
+      }
+      if (touchPointsRef.current.size > 2 || pinchRef.current) return;
+    }
+
     // RIGHT CLICK or MIDDLE CLICK → PAN
     if (event.button === 2 || event.button === 1) {
       event.preventDefault();
@@ -667,6 +791,14 @@ export default function ChatRoom() {
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (event.pointerType === 'touch' && touchPointsRef.current.has(event.pointerId)) {
+      touchPointsRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pinchRef.current) {
+        updatePinch(event.currentTarget);
+        return;
+      }
+    }
+
     // PANNING
     if (panStateRef.current.active && panStateRef.current.pointerId === event.pointerId) {
       const dx = event.clientX - panStateRef.current.lastX;
@@ -679,7 +811,7 @@ export default function ChatRoom() {
 
       const canvas = canvasRef.current;
       if (canvas) {
-        cameraRef.current = clampCamera(cameraRef.current, canvas.width, canvas.height);
+        cameraRef.current = clampCamera(cameraRef.current, canvas.clientWidth, canvas.clientHeight);
       }
       redrawBoard();
       return;
@@ -715,7 +847,9 @@ export default function ChatRoom() {
     if (!drawStateRef.current.drawing) return;
     const coordinates = getCanvasCoordinates(event);
     drawStateRef.current.drawing = false;
-    event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
 
     if (!coordinates || !shouldCommit) {
       draftShapeRef.current = null;
@@ -761,6 +895,8 @@ export default function ChatRoom() {
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (releaseTouch(event)) return;
+
     if (panStateRef.current.active && panStateRef.current.pointerId === event.pointerId) {
       panStateRef.current.active = false;
       panStateRef.current.pointerId = null;
@@ -780,6 +916,12 @@ export default function ChatRoom() {
     if (event.button === 0) {
       finishDrawing(event, false);
     }
+  }
+
+  // The browser took the pointer away (e.g. a system gesture): drop the stroke, draw nothing.
+  function handlePointerCancel(event: ReactPointerEvent<HTMLCanvasElement>) {
+    releaseTouch(event);
+    finishDrawing(event, false);
   }
 
   function handleLeaveRoom() {
@@ -858,7 +1000,7 @@ export default function ChatRoom() {
     const next = clampPanelPosition(
       dragStateRef.current.originX + deltaX,
       dragStateRef.current.originY + deltaY,
-      panelSize
+      visiblePanelSize
     );
     setPanelPosition(next);
   }
@@ -886,10 +1028,10 @@ export default function ChatRoom() {
     if (!isResizingPanel) return;
     const deltaX = event.clientX - resizeStateRef.current.startX;
     const deltaY = event.clientY - resizeStateRef.current.startY;
-    const nextSize: PanelSize = {
-      width: clamp(resizeStateRef.current.originWidth + deltaX, PANEL_MIN_WIDTH, PANEL_MAX_WIDTH),
-      height: clamp(resizeStateRef.current.originHeight + deltaY, PANEL_MIN_HEIGHT, PANEL_MAX_HEIGHT),
-    };
+    const nextSize = fitPanelSize({
+      width: resizeStateRef.current.originWidth + deltaX,
+      height: resizeStateRef.current.originHeight + deltaY,
+    });
     setPanelSize(nextSize);
     setPanelPosition((current) => (current ? clampPanelPosition(current.x, current.y, nextSize) : current));
   }
@@ -920,11 +1062,10 @@ export default function ChatRoom() {
             <canvas
               ref={canvasRef}
               className="board-canvas"
-              width={1920}
-              height={1080}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerCancel}
               onPointerLeave={handlePointerLeave}
               onWheel={handleWheel}
               onContextMenu={(event) => event.preventDefault()}
@@ -956,12 +1097,12 @@ export default function ChatRoom() {
           <div
             className={`video-wrap ${isDraggingPanel || isResizingPanel ? 'no-transition' : ''} ${
               isDraggingPanel ? 'dragging' : ''
-            }`}
+            } ${panelCollapsed ? 'collapsed' : ''}`}
             style={{
               left: panelPosition.x,
               top: panelPosition.y,
-              width: panelSize.width,
-              height: panelSize.height,
+              width: visiblePanelSize.width,
+              height: visiblePanelSize.height,
             }}
           >
             <div
@@ -969,25 +1110,50 @@ export default function ChatRoom() {
               onPointerDown={handlePanelDragPointerDown}
               onPointerMove={handlePanelDragPointerMove}
               onPointerUp={handlePanelDragPointerUp}
+              onPointerCancel={handlePanelDragPointerUp}
               onPointerLeave={handlePanelDragPointerUp}
-              role="button"
-              tabIndex={0}
               aria-label="Drag participant panel"
             >
               <div className="panel-drag-title">
                 <Users size={12} />
                 <span>Participants</span>
               </div>
-              <span className="panel-participant-count">Live</span>
+              <div className="panel-header-actions">
+                <span className="panel-participant-count">Live</span>
+                <button
+                  type="button"
+                  className="panel-collapse-btn"
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => setPanelCollapsed((current) => !current)}
+                  aria-label={panelCollapsed ? 'Show videos' : 'Hide videos'}
+                  aria-expanded={!panelCollapsed}
+                  title={panelCollapsed ? 'Show videos' : 'Hide videos'}
+                >
+                  {panelCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+                </button>
+              </div>
             </div>
 
+            {/* Hidden (not unmounted) when collapsed, so the call and audio keep running. */}
             <div className="video-wrap-body">
-              {videoStatus === 'loading' && <div className="video-placeholder">Connecting video...</div>}
+              {(videoStatus === 'loading' || videoStatus === 'connecting') && (
+                <div className="video-placeholder video-status">Connecting video...</div>
+              )}
               {videoStatus === 'error' && (
-                <div className="video-placeholder error">Video unavailable</div>
+                <div className="video-placeholder video-status error">
+                  <span>Video unavailable</span>
+                  <button
+                    type="button"
+                    className="video-retry-btn"
+                    onClick={() => setVideoAttempt((attempt) => attempt + 1)}
+                  >
+                    Retry
+                  </button>
+                </div>
               )}
               {videoToken && videoUrl && (
                 <LiveKitRoom
+                  key={videoAttempt}
                   token={videoToken}
                   serverUrl={videoUrl}
                   connect={true}
@@ -999,7 +1165,7 @@ export default function ChatRoom() {
                 >
                   <RoomAudioRenderer muted={!speakerOn} />
                   <LiveKitMediaSync cameraOn={cameraOn} micOn={micOn} />
-                  <VideoStrip adminIdentity={room?.admin?.id} />
+                  <VideoStrip adminIdentity={room?.admin?.id} perPage={tilesPerPage(panelSize.width)} />
                 </LiveKitRoom>
               )}
             </div>

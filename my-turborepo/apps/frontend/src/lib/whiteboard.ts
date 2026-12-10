@@ -161,6 +161,11 @@ export function drawScene(
   camera: Camera,
   previewShape?: Shape | null
 ) {
+  // The canvas bitmap is (CSS size x devicePixelRatio). The background is painted in
+  // bitmap pixels; shapes are drawn in CSS pixels so they keep their true proportions
+  // on any screen shape and stay sharp on high-density phone screens.
+  const pixelRatio = canvas.clientWidth > 0 ? canvas.width / canvas.clientWidth : 1;
+  context.setTransform(1, 0, 0, 1, 0, 0);
   context.clearRect(0, 0, canvas.width, canvas.height);
   const boardGradient = context.createLinearGradient(0, 0, 0, canvas.height);
   boardGradient.addColorStop(0, '#03050a');
@@ -192,6 +197,7 @@ export function drawScene(
   context.fillStyle = sheen;
   context.fillRect(0, 0, canvas.width, canvas.height);
 
+  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
   shapes.forEach((shape) =>
     drawShape(context, shape, camera, false)
 );

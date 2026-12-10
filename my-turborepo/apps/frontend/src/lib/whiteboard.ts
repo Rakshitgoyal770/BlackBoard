@@ -55,7 +55,9 @@ export function clampCamera(
 }
 
 
-export type Shape =
+// Every shape carries a unique id (crypto.randomUUID) so it can be de-duplicated,
+// undone and deleted across all clients. Shapes saved before ids existed get one on load.
+export type Shape = (
   | {
       type: 'rectangle';
       x: number;
@@ -82,7 +84,8 @@ export type Shape =
         x :number;
         y :number;
       }[]
-    };
+    }
+) & { id?: string };
 
     function transformPoint(
     x: number,
@@ -98,9 +101,11 @@ export type Shape =
 export function parseShape(message: string): Shape | null {
   try {
     const parsed = JSON.parse(message) as Partial<Shape> & { type?: string };
+    const id = typeof parsed.id === 'string' ? parsed.id : undefined;
 
     if (parsed.type === 'rectangle') {
       return {
+        id,
         type: 'rectangle',
         x: Number(parsed.x),
         y: Number(parsed.y),
@@ -111,6 +116,7 @@ export function parseShape(message: string): Shape | null {
 
     if (parsed.type === 'circle') {
       return {
+        id,
         type: 'circle',
         centerX: Number(parsed.centerX),
         centerY: Number(parsed.centerY),
@@ -120,6 +126,7 @@ export function parseShape(message: string): Shape | null {
 
     if (parsed.type === 'line') {
       return {
+        id,
         type: 'line',
         startX: Number(parsed.startX),
         startY: Number(parsed.startY),
@@ -130,6 +137,7 @@ export function parseShape(message: string): Shape | null {
 
     if (parsed.type === 'pencil') {
     return {
+        id,
         type: 'pencil',
         points: Array.isArray(parsed.points)
             ? parsed.points.map((point) => ({

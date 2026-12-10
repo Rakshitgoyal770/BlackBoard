@@ -3,11 +3,36 @@ import { AccessToken } from 'livekit-server-sdk';
 import express from 'express';
 import { prisma } from '@repo/db';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
 import cors from 'cors'
 import { secretKey } from './config';
 import middleware from './middleware';
 const app = express();
 const PORT = Number(process.env.PORT ?? 5000);
+const BCRYPT_ROUNDS = 10;
+// Whiteboard history sent to a client when it opens a room (the newest shapes).
+const HISTORY_LIMIT = 2000;
+
+/**
+ * Check a login password against what is stored.
+ * Accounts created before hashing was added still hold the plain password: those are
+ * accepted once and upgraded to a bcrypt hash on the spot, so nobody has to re-register.
+ */
+async function passwordMatches(userId: string, password: string, stored: string): Promise<boolean> {
+    if (stored.startsWith('$2')) {
+        return bcrypt.compare(password, stored);
+    }
+
+    if (stored !== password) {
+        return false;
+    }
+
+    await prisma.user.update({
+        where: { id: userId },
+        data: { password: await bcrypt.hash(password, BCRYPT_ROUNDS) },
+    });
+    return true;
+}
 const ALLOWED_ORIGIN = process.env.CORS_ORIGIN ?? '*';
 
 app.use((req, res, next) => {
@@ -54,11 +79,14 @@ app.post('/SignUp', async (req, res) => {
             return res.status(409).send('User already exists');
         }
 
+        // Store only a bcrypt hash, never the password itself.
+        const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+
         user = await prisma.user.create({
             // @ts-ignore
             data: {
                 username: username,
-                password: password,
+                password: passwordHash,
                 name: username,
                 email: `${username}@local.dev`
             }
@@ -85,15 +113,10 @@ app.post('/Login', async (req, res) => {
     }
 
     try {
-        const user = await prisma.user.findFirst({ where: { username, password } });
+        const user = await prisma.user.findFirst({ where: { username } });
 
-        if (!user) {
+        if (!user || !(await passwordMatches(user.id, password, user.password))) {
             return res.status(401).send('Invalid username or password');
-        }
-
-        if (!secretKey) {
-            console.error('Login error: secretKey is undefined - check JWT env variable on the server.');
-            return res.status(500).send('Server misconfiguration: missing secret key');
         }
 
         const token = jwt.sign({ UserId: user.id }, secretKey, { expiresIn: '1h' });
@@ -196,10 +219,12 @@ app.get('/rooms/:roomId/messages', middleware, async (req, res) => {
             return res.status(404).send('Room not found');
         }
 
-        const messages = await prisma.chat.findMany({
+        // Take the NEWEST rows (desc) and flip them back to drawing order below.
+        // Sorting ascending with a limit returned the oldest shapes and dropped recent ones.
+        const newestFirst = await prisma.chat.findMany({
             where: { roomId },
-            orderBy: { createdAt: 'asc' },
-            take: 100,
+            orderBy: { id: 'desc' },
+            take: HISTORY_LIMIT,
             include: {
                 user: {
                     select: {
@@ -210,6 +235,8 @@ app.get('/rooms/:roomId/messages', middleware, async (req, res) => {
                 }
             }
         });
+
+        const messages = newestFirst.reverse();
 
         res.json(
             messages.map((chat) => ({

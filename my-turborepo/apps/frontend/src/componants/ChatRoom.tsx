@@ -71,6 +71,7 @@ type SocketMessage = {
   id?: number;
   roomId?: number;
   message?: string;
+  shapeId?: string;
 };
 
 type JoinRoomNavState = {
@@ -91,18 +92,30 @@ const PARTICIPANTS_PER_PAGE = 4;
 type PanelPosition = { x: number; y: number };
 type PanelSize = { width: number; height: number };
 
+// De-duplicate by shape id. (Comparing the JSON of whole shapes, as before, merged two
+// identical shapes drawn on purpose into one.) The JSON key is only a fallback for id-less shapes.
+function shapeKey(shape: Shape) {
+  return shape.id ?? JSON.stringify(shape);
+}
+
 function mergeShapes(current: Shape[], incoming: Shape[]) {
   const merged = [...current];
-  const seen = new Set(current.map((shape) => JSON.stringify(shape)));
+  const seen = new Set(current.map(shapeKey));
 
   incoming.forEach((shape) => {
-    const key = JSON.stringify(shape);
+    const key = shapeKey(shape);
     if (seen.has(key)) return;
     seen.add(key);
     merged.push(shape);
   });
 
   return merged;
+}
+
+// Shapes saved before ids existed get a stable id from their database row.
+function withStoredId(shape: Shape, rowId: number | undefined): Shape {
+  if (shape.id || rowId === undefined) return shape;
+  return { ...shape, id: `db-${rowId}` };
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -260,7 +273,6 @@ export default function ChatRoom() {
   const toolRef = useRef<Tool>('rectangle');
   const shapesRef = useRef<Shape[]>([]);
   const draftShapeRef = useRef<Shape | null>(null);
-  const pendingShapesRef = useRef<string[]>([]);
   const drawStateRef = useRef({ drawing: false, startX: 0, startY: 0 });
 
   const [room, setRoom] = useState<RoomInfo | null>(null);
@@ -276,8 +288,9 @@ export default function ChatRoom() {
   const [micOn, setMicOn] = useState(initialMicOn);
   const [speakerOn, setSpeakerOn] = useState(true);
 
-  const undoStack = useRef<Shape[][]>([]);
-  const redoStack = useRef<Shape[][]>([]);
+  // Undo/redo track only the shapes THIS user drew, so undo never removes someone else's work.
+  const undoStack = useRef<Shape[]>([]);
+  const redoStack = useRef<Shape[]>([]);
 
   // ── Floating participant panel state ───────────────────────────────────
   const [panelPosition, setPanelPosition] = useState<PanelPosition | null>(null);
@@ -413,7 +426,10 @@ export default function ChatRoom() {
         const roomPayload = (await roomRes.json()) as RoomInfo;
         const messagesPayload = (await messagesRes.json()) as StoredMessage[];
         const parsedShapes = messagesPayload
-          .map((entry) => parseShape(entry.message))
+          .map((entry) => {
+            const shape = parseShape(entry.message);
+            return shape ? withStoredId(shape, entry.id) : null;
+          })
           .filter((shape): shape is Shape => shape !== null);
 
         if (!isActive) return;
@@ -500,16 +516,23 @@ export default function ChatRoom() {
     socket.addEventListener('message', (event) => {
       try {
         const data = JSON.parse(event.data) as SocketMessage;
-        if (data.type !== 'chat' || data.roomId !== roomId || !data.message) return;
+        if (data.roomId !== roomId) return;
 
-        const incomingShape = parseShape(data.message);
-        if (!incomingShape) return;
-
-        if (pendingShapesRef.current[0] === data.message) {
-          pendingShapesRef.current.shift();
+        // Someone undid one of their shapes.
+        if (data.type === 'shape_deleted' && data.shapeId) {
+          const nextShapes = shapesRef.current.filter((shape) => shape.id !== data.shapeId);
+          shapesRef.current = nextShapes;
+          setShapes(nextShapes);
           return;
         }
 
+        if (data.type !== 'chat' || !data.message) return;
+
+        const parsed = parseShape(data.message);
+        if (!parsed) return;
+        const incomingShape = withStoredId(parsed, data.id);
+
+        // Our own shapes come back as an echo; the id de-duplication in mergeShapes drops them.
         const nextShapes = mergeShapes(shapesRef.current, [incomingShape]);
         shapesRef.current = nextShapes;
         setShapes(nextShapes);
@@ -561,9 +584,12 @@ export default function ChatRoom() {
     };
   }
 
-  function saveHistory() {
-    undoStack.current.push(shapesRef.current.map((shape) => structuredClone(shape)));
-    redoStack.current = [];
+  // Send a message to the room; false when the connection is down.
+  function sendToRoom(payload: Record<string, unknown>) {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify({ roomId, ...payload }));
+    return true;
   }
 
   function handleWheel(event: ReactWheelEvent<HTMLCanvasElement>) {
@@ -703,7 +729,6 @@ export default function ChatRoom() {
       if (!draftShapeRef.current || draftShapeRef.current.type !== 'pencil') return;
       nextShape = draftShapeRef.current;
     } else {
-      saveHistory();
       nextShape = buildShape(
         toolRef.current,
         drawStateRef.current.startX,
@@ -713,18 +738,26 @@ export default function ChatRoom() {
       );
     }
 
+    // A fresh id for every shape, pencil strokes included (they could not be undone before).
+    nextShape = { ...nextShape, id: crypto.randomUUID() };
+
     draftShapeRef.current = null;
-    const nextShapes = mergeShapes(shapesRef.current, [nextShape]);
+    addShapeLocally(nextShape);
+    undoStack.current.push(nextShape);
+    redoStack.current = [];
+    sendToRoom({ type: 'chat', message: JSON.stringify(nextShape) });
+  }
+
+  function addShapeLocally(shape: Shape) {
+    const nextShapes = mergeShapes(shapesRef.current, [shape]);
     shapesRef.current = nextShapes;
     setShapes(nextShapes);
+  }
 
-    const socket = socketRef.current;
-    const serializedShape = JSON.stringify(nextShape);
-
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      pendingShapesRef.current.push(serializedShape);
-      socket.send(JSON.stringify({ type: 'chat', roomId, message: serializedShape }));
-    }
+  function removeShapeLocally(shapeId: string) {
+    const nextShapes = shapesRef.current.filter((shape) => shape.id !== shapeId);
+    shapesRef.current = nextShapes;
+    setShapes(nextShapes);
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLCanvasElement>) {
@@ -753,21 +786,35 @@ export default function ChatRoom() {
     navigate('/join-room', { replace: true });
   }
 
+  // Undo removes your last shape for everyone (server deletes it and broadcasts).
   function undo() {
-    if (undoStack.current.length === 0) return;
-    redoStack.current.push(structuredClone(shapesRef.current));
-    const previous = undoStack.current.pop()!;
-    shapesRef.current = previous;
-    setShapes(previous);
+    const shape = undoStack.current[undoStack.current.length - 1];
+    if (!shape?.id) return;
+
+    if (!sendToRoom({ type: 'delete_shape', shapeId: shape.id })) {
+      showToast('Offline: reconnect to undo.');
+      return;
+    }
+
+    undoStack.current.pop();
+    redoStack.current.push(shape);
+    removeShapeLocally(shape.id);
     redrawBoard();
   }
 
+  // Redo puts the same shape (same id) back for everyone.
   function redo() {
-    if (redoStack.current.length === 0) return;
-    undoStack.current.push(structuredClone(shapesRef.current));
-    const next = redoStack.current.pop()!;
-    shapesRef.current = next;
-    setShapes(next);
+    const shape = redoStack.current[redoStack.current.length - 1];
+    if (!shape) return;
+
+    if (!sendToRoom({ type: 'chat', message: JSON.stringify(shape) })) {
+      showToast('Offline: reconnect to redo.');
+      return;
+    }
+
+    redoStack.current.pop();
+    undoStack.current.push(shape);
+    addShapeLocally(shape);
     redrawBoard();
   }
 
